@@ -37,11 +37,7 @@ object Flay extends DuplicationTool {
   private val defaultMassThreshold = 16
 
   private def massThreshold(options: Map[Options.Key, Options.Value]): Int = {
-    options
-      .get(Options.Key("mass"))
-      .map(value => value: JsValue)
-      .flatMap(_.asOpt[Int])
-      .getOrElse(defaultMassThreshold)
+    options.get(Options.Key("mass")).map(value => value: JsValue).flatMap(_.asOpt[Int]).getOrElse(defaultMassThreshold)
   }
 
   private def minTokenMatch(options: Map[Options.Key, Options.Value]): Int = {
