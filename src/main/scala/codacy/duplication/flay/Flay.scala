@@ -30,8 +30,6 @@ object Flay extends DuplicationTool {
     }
   }
 
-  // --diff is required: the report must include each clone's source lines,
-  // which the Scala side uses to compute end lines.
   private def command(srcDir: Source.Directory, options: Map[Options.Key, Options.Value]): List[String] = {
     List("ruby", "-Ilib", "bin/flay", "--diff", "--report", "--mass", massThreshold(options).toString, srcDir.path)
   }
