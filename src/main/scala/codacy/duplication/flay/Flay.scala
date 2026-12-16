@@ -19,7 +19,7 @@ object Flay extends DuplicationTool {
                      options: Map[Options.Key, Options.Value]): Try[List[DuplicationClone]] = {
 
     val flayBinDirectory = new File(sys.env.getOrElse("FLAY_SOURCE_PATH", "src/main/resources/flay"))
-    val result = CommandRunner.exec(command(path), Some(flayBinDirectory))
+    val result = CommandRunner.exec(command(path, options), Some(flayBinDirectory))
 
     (for {
       output <- result
@@ -30,8 +30,20 @@ object Flay extends DuplicationTool {
     }
   }
 
-  private def command(srcDir: Source.Directory): List[String] = {
-    List("sh", "-c", s"rake codacy[${srcDir.path}] 2>/dev/null")
+  // --diff is required: the report must include each clone's source lines,
+  // which the Scala side uses to compute end lines.
+  private def command(srcDir: Source.Directory, options: Map[Options.Key, Options.Value]): List[String] = {
+    List("ruby", "-Ilib", "bin/flay", "--diff", "--report", "--mass", massThreshold(options).toString, srcDir.path)
+  }
+
+  private val defaultMassThreshold = 16
+
+  private def massThreshold(options: Map[Options.Key, Options.Value]): Int = {
+    options
+      .get(Options.Key("mass"))
+      .map(value => value: JsValue)
+      .flatMap(_.asOpt[Int])
+      .getOrElse(defaultMassThreshold)
   }
 
   private def minTokenMatch(options: Map[Options.Key, Options.Value]): Int = {
