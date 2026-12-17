@@ -403,8 +403,9 @@ class Flay
   def node_for entry
     return entry.node if entry.node
 
-    index = (@reparsed ||= {})[entry.file] ||= index_nodes(entry.file)
-    index[[entry.line, entry.structural_hash]]
+    # entries arrive sorted by file, so one cached file is enough
+    @index_cache = [entry.file, index_nodes(entry.file)] unless @index_cache && @index_cache.first == entry.file
+    @index_cache.last[[entry.line, entry.structural_hash]]
   end
 
   ##
@@ -634,8 +635,6 @@ class Flay
       json[:summary] = summary
     else
       data.each_with_index do |item, count|
-        @reparsed = {}
-
         entries = sorted_entries(hashes[item.structural_hash])
         sources = nil
 
@@ -706,8 +705,6 @@ class Flay
     shown = 0
 
     data.each_with_index do |item, count|
-      @reparsed = {}
-
       # with --diff, locations whose source cannot be rendered are dropped
       if option[:diff] then
         kept = sorted_entries(hashes[item.structural_hash]).map { |entry|
