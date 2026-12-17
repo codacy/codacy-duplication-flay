@@ -101,7 +101,7 @@ class TestSexp < Minitest::Test
     contained = s(:a, s(:b,s(:c)), s(:d,s(:e)))
     container = s(:d, contained)
 
-    flay = Flay.new :mass => 0
+    flay = Flay.new :mass => 0, :keep_nodes => true
     flay.process_sexp s(:outer,contained)
     2.times { flay.process_sexp s(:outer,container) }
 
@@ -121,7 +121,7 @@ class TestSexp < Minitest::Test
           ]
     EOM
 
-    assert_equal exp, flay.hashes.values.sort_by(&:inspect)
+    assert_equal exp, sexp_buckets(flay)
 
     flay.prune
 
@@ -130,7 +130,7 @@ class TestSexp < Minitest::Test
             s(:d, s(:a, s(:b, s(:c)), s(:d, s(:e))))]
           ]
 
-    assert_equal exp, flay.hashes.values.sort_by(&:inspect)
+    assert_equal exp, sexp_buckets(flay)
   end
 
   def test_prune_liberal
@@ -157,7 +157,7 @@ class TestSexp < Minitest::Test
           ]
     EOM
 
-    assert_equal exp, flay.hashes.values.sort_by(&:inspect)
+    assert_equal exp, sexp_buckets(flay)
 
     flay.prune
 
@@ -169,7 +169,7 @@ class TestSexp < Minitest::Test
             s(:d, s(:a, s(:b, s(:c)), s(:d, s(:e))))]
           ]
 
-    assert_equal exp, flay.hashes.values.sort_by(&:inspect)
+    assert_equal exp, sexp_buckets(flay)
   end
 
   def test_process_sexp
@@ -336,7 +336,7 @@ class TestSexp < Minitest::Test
   end
 
   def test_report_diff
-    flay = Flay.new OPTS.merge(:diff => true)
+    flay = Flay.new OPTS.merge(:diff => true, :keep_nodes => true)
 
     flay.process_sexp DOG_AND_CAT.deep_clone
     flay.analyze
@@ -373,7 +373,7 @@ class TestSexp < Minitest::Test
   end
 
   def test_report_diff_plugin_converter
-    flay = Flay.new OPTS.merge(:diff => true)
+    flay = Flay.new OPTS.merge(:diff => true, :keep_nodes => true)
 
     flay.process_sexp DOG_AND_CAT.deep_clone
     flay.analyze
@@ -528,6 +528,11 @@ class TestSexp < Minitest::Test
 
   def refute_nodes type
     assert flay.hashes.values.flatten(1).none? { |s| s.sexp_type == type }, "Found #{type} nodes!"
+  end
+
+  # The sexps of each bucket; needs Flay.new(:keep_nodes => true) or :liberal
+  def sexp_buckets flay
+    flay.hashes.values.map { |entries| entries.map(&:node) }.sort_by(&:inspect)
   end
 
   def assert_nodes type
@@ -692,6 +697,59 @@ class TestSexp < Minitest::Test
     refute_empty flay.hashes
     refute_nodes :filter_me
     assert_nodes :keep
+  end
+
+  def test_lean_entries_do_not_keep_nodes
+    flay = Flay.new OPTS
+    flay.process_sexp @s.deep_clone
+
+    refute_empty flay.hashes
+    flay.hashes.values.flatten(1).each do |entry|
+      assert_nil entry.node
+      assert_kind_of Array, entry.subhashes
+    end
+  end
+
+  def test_report_diff_drops_locations_ruby2ruby_cannot_render
+    Dir.mktmpdir do |dir|
+      splat = "def f\n  begin\n    g\n  rescue *ERRS => e\n    h(e)\n  end\nend\n"
+      plain = "def f\n  begin\n    g\n  rescue IOError => e\n    h(e)\n  end\nend\n"
+      %w[bad1.rb bad2.rb].each { |n| File.write(File.join(dir, n), splat) }
+      %w[ok1.rb ok2.rb].each { |n| File.write(File.join(dir, n), plain) }
+
+      flay = Flay.new OPTS.merge(:diff => true, :report => true)
+      flay.process(*Dir.glob(File.join(dir, "*.rb")).sort)
+
+      out = StringIO.new
+      flay.report out
+      clones = JSON.parse(out.string)["clones"]
+
+      refute_empty clones
+      files = clones.flat_map { |c| c["files"].map { |f| File.basename(f["filename"]) } }
+      assert_equal %w[ok1.rb ok2.rb], files.sort
+      assert_equal [1], clones.map { |c| c["prefix"].to_i }
+    end
+  end
+
+  def test_report_diff_lean_matches_kept_nodes
+    Dir.mktmpdir do |dir|
+      a = File.join(dir, "dog.rb")
+      b = File.join(dir, "cat.rb")
+      File.write(a, "class Dog\n  def x\n    return \"Hello\"\n  end\nend\n")
+      File.write(b, "class Cat\n  def y\n    return \"Hello\"\n  end\nend\n")
+
+      outputs = [false, true].map do |keep|
+        flay = Flay.new OPTS.merge(:diff => true, :report => true, :keep_nodes => keep)
+        flay.process(a, b)
+
+        out = StringIO.new
+        flay.report out
+        out.string
+      end
+
+      assert_equal outputs.last, outputs.first
+      refute_empty JSON.parse(outputs.first)["clones"]
+    end
   end
 
 end

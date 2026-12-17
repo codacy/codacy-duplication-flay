@@ -22,6 +22,19 @@ class Flay
     alias fuzzy? fuzzy
   end
 
+  ##
+  # A stored clone candidate. Holds only what analysis and reporting need,
+  # so the parsed tree it came from can be garbage collected. The Sexp
+  # itself is kept in +node+ only when --liberal or --fuzzy needs it.
+
+  class Entry < Struct.new(:structural_hash, :file, :line, :sexp_type, :mass, :modified, :subhashes, :content_fingerprint, :node)
+    alias modified? modified
+
+    def first
+      sexp_type
+    end
+  end
+
   def self.run args = ARGV
     extensions = ["rb"] + Flay.load_plugins
     glob = "**/*.{#{extensions.join ","}}"
@@ -47,6 +60,7 @@ class Flay
       :timeout => 10,
       :liberal => false,
       :fuzzy   => false,
+      :keep_nodes => false,
       :only    => nil,
       :filters => [],
       :parser  => NotRubyParser,
@@ -194,23 +208,10 @@ class Flay
     files.each do |file|
       warn "Processing #{file}" if option[:verbose]
 
-      ext = File.extname(file).sub(/^\./, "")
-      ext = "rb" if ext.nil? || ext.empty?
-      msg = "process_#{ext}"
-
-      unless respond_to? msg then
-        warn "  Unknown file type: #{ext}, defaulting to ruby"
-        msg = "process_rb"
-      end
+      msg = parser_method_for file
 
       begin
-        sexp = begin
-                 send msg, file
-               rescue => e
-                 warn "  #{e.message.strip}"
-                 warn "  skipping #{file}"
-                 nil
-               end
+        sexp = parse_file file, msg
 
         next unless sexp
 
@@ -222,13 +223,40 @@ class Flay
   end
 
   ##
+  # Name of the parse method used for +file+, chosen by extension.
+
+  def parser_method_for file, quiet = false
+    ext = File.extname(file).sub(/^\./, "")
+    ext = "rb" if ext.nil? || ext.empty?
+    msg = "process_#{ext}"
+
+    unless respond_to? msg then
+      warn "  Unknown file type: #{ext}, defaulting to ruby" unless quiet
+      msg = "process_rb"
+    end
+
+    msg
+  end
+
+  ##
+  # Parse +file+ with +msg+, returning the sexp or nil if it was skipped.
+
+  def parse_file file, msg
+    send msg, file
+  rescue => e
+    warn "  #{e.message.strip}"
+    warn "  skipping #{file}"
+    nil
+  end
+
+  ##
   # Prune, find identical nodes, and update masses.
 
   def analyze filter = nil
     self.prune
 
     self.hashes.each do |hash,nodes|
-      identical[hash] = nodes[1..-1].all? { |n| n == nodes.first }
+      identical[hash] = nodes[1..-1].all? { |n| same_node? n, nodes.first }
     end
 
     update_masses
@@ -244,14 +272,14 @@ class Flay
     sorted.map { |hash, mass|
       nodes = hashes[hash]
 
-      next unless nodes.first.first == filter if filter
+      next unless nodes.first.sexp_type == filter if filter
 
       same  = identical[hash]
       node  = nodes.first
       n     = nodes.size
       bonus = "*#{n}" if same
 
-      locs = nodes.sort_by { |x| [x.file, x.line] }.each_with_index.map { |x, i|
+      locs = sorted_entries(nodes).each_with_index.map { |x, i|
         extra = :fuzzy if x.modified?
         Location[x.file, x.line, extra]
       }
@@ -309,10 +337,112 @@ class Flay
       next :skip if node.none? { |sub| Sexp === sub }
       next :skip if node.mass < self.mass_threshold
 
-      self.hashes[node.structural_hash] << node
+      self.hashes[node.structural_hash] << record(node)
 
       process_fuzzy node, option[:fuzzy] if option[:fuzzy]
     end
+  end
+
+  ##
+  # Whether stored entries must keep their Sexp (needed by --liberal and
+  # --fuzzy, or explicitly with :keep_nodes). Otherwise entries are
+  # lightweight and the parsed trees are freed.
+
+  def retain_nodes?
+    option[:liberal] || option[:fuzzy] || option[:keep_nodes]
+  end
+
+  ##
+  # Build the Entry stored for +node+.
+
+  def record node
+    Entry.new(node.structural_hash,
+              node.file,
+              node.line,
+              node.sexp_type,
+              node.mass,
+              node.modified?,
+              node.all_structural_subhashes,
+              content_fingerprint(node),
+              (node if retain_nodes?))
+  end
+
+  ##
+  # A fingerprint of the full content of +node+, leaf values included.
+  # Sexp#hash is not used: it can collide for distinct operator symbols
+  # (e.g. :+ and :-) on some Ruby builds.
+
+  def content_fingerprint node
+    text = node.inspect
+    (text.bytesize << 32) | Zlib.crc32(text)
+  end
+
+  ##
+  # Entries for a bucket, ordered by location.
+
+  def sorted_entries entries
+    entries.sort_by { |x| [x.file, x.line] }
+  end
+
+  ##
+  # Whether two entries of the same bucket are identical, i.e. equal as
+  # sexps including leaf values (structural_hash ignores those).
+
+  def same_node? a, b
+    if a.node and b.node then
+      a.node == b.node
+    else
+      a.content_fingerprint == b.content_fingerprint
+    end
+  end
+
+  ##
+  # The Sexp for +entry+. Entries that did not keep their Sexp are found
+  # by parsing their file again; only called for --diff output.
+
+  def node_for entry
+    return entry.node if entry.node
+
+    index = (@reparsed ||= {})[entry.file] ||= index_nodes(entry.file)
+    index[[entry.line, entry.structural_hash]]
+  end
+
+  ##
+  # The --diff source text for +entry+, or nil if it cannot be rendered.
+  # Ruby2Ruby raises on some constructs (e.g. rescue with a splat); the
+  # location is then skipped with a warning rather than failing the run.
+
+  def diff_source entry
+    node = node_for entry
+    if node.nil? then
+      warn "  skipping diff for #{entry.file}:#{entry.line}: could not parse file again"
+      return nil
+    end
+
+    msg = "sexp_to_#{File.extname(entry.file).sub(/./, "")}"
+    self.respond_to?(msg) ? self.send(msg, node) : sexp_to_rb(node)
+  rescue StandardError => e
+    warn "  skipping diff for #{entry.file}:#{entry.line}: #{e.message.lines.first.to_s.strip}"
+    nil
+  end
+
+  ##
+  # Map of [line, structural_hash] to the nodes that process_sexp would
+  # store for +file+.
+
+  def index_nodes file
+    index = {}
+    sexp = parse_file file, parser_method_for(file, true)
+    return index unless sexp
+
+    filter_sexp(sexp).deep_each do |node|
+      next :skip if node.none? { |sub| Sexp === sub }
+      next :skip if node.mass < self.mass_threshold
+
+      index[[node.line, node.structural_hash]] ||= node
+    end
+
+    index
   end
 
   # :stopdoc:
@@ -345,7 +475,7 @@ class Flay
           sub.file == new_node.file and sub.line == new_node.line
         }
 
-        self.hashes[new_node.structural_hash] << new_node
+        self.hashes[new_node.structural_hash] << record(new_node)
       end
     end
   end
@@ -376,7 +506,7 @@ class Flay
 
     # extract all subtree hashes from all nodes
     self.hashes.values.each do |nodes|
-      nodes.first.all_structural_subhashes.each do |h|
+      nodes.first.subhashes.each do |h|
         hashes_to_prune[h] = true
       end
     end
@@ -396,11 +526,11 @@ class Flay
 
     # record each subtree by subhash, but skip if subtree mass > parent mass
     self.hashes.values.each do |nodes|
-      nodes.each do |node|
-        tophash  = node.structural_hash
+      nodes.each do |entry|
+        tophash  = entry.structural_hash
         topscore = self.masses[tophash]
 
-        node.deep_each do |subnode|
+        entry.node.deep_each do |subnode|
           subhash  = subnode.structural_hash
           subscore = self.masses[subhash]
 
@@ -413,7 +543,8 @@ class Flay
 
     # nuke only individual items by object identity
     self.hashes.each do |h,v|
-      v.delete_eql hashes_to_prune[h]
+      pruned = hashes_to_prune[h]
+      v.delete_if { |entry| pruned.any? { |subnode| subnode.equal? entry.node } }
     end
 
     # nuke buckets we happened to fully empty
@@ -503,8 +634,18 @@ class Flay
       json[:summary] = summary
     else
       data.each_with_index do |item, count|
+        @reparsed = {}
+
+        entries = sorted_entries(hashes[item.structural_hash])
+        sources = nil
+
+        if option[:diff] then
+          # locations whose source cannot be rendered are dropped
+          sources = entries.map { |entry| diff_source entry }
+        end
+
         clone = {}
-        prefix = "%d" % (count + 1) if option[:number]
+        prefix = "%d" % (clones.size + 1) if option[:number]
         clone[:prefix] = prefix
 
         match = item.identical? ? "IDENTICAL" : "Similar"
@@ -525,19 +666,17 @@ class Flay
           file[:extra] = extra unless extra.nil?
 
           if option[:diff] then
-            nodes = hashes[item.structural_hash]
-            node = nodes[i]
-
-            source = begin
-              msg = "sexp_to_#{File.extname(node.file).sub(/./, "")}"
-              self.respond_to?(msg) ? self.send(msg, node) : sexp_to_rb(node)
-            end
+            source = sources[i]
+            next if source.nil?
 
             file[:contents] = source.split("\n")
           end
 
           files.push(file)
         end
+
+        # a clone needs at least two locations to be reported
+        next if files.size < 2
 
         clone[:files] = files
 
@@ -564,8 +703,22 @@ class Flay
       return
     end
 
+    shown = 0
+
     data.each_with_index do |item, count|
-      prefix = "%d) " % (count + 1) if option[:number]
+      @reparsed = {}
+
+      # with --diff, locations whose source cannot be rendered are dropped
+      if option[:diff] then
+        kept = sorted_entries(hashes[item.structural_hash]).map { |entry|
+          [entry, diff_source(entry)]
+        }.reject { |_, source| source.nil? }
+
+        next if kept.size < 2
+      end
+
+      shown += 1
+      prefix = "%d) " % shown if option[:number]
 
       match = item.identical? ? "IDENTICAL" : "Similar"
 
@@ -573,23 +726,20 @@ class Flay
       io.puts "%s%s code found in %p (mass%s = %d)" %
         [prefix, match, item.name, item.bonus, item.mass]
 
-      item.locations.each_with_index do |loc, i|
-        loc_prefix = "%s: " % (?A.ord + i).chr if option[:diff]
-        extra = " (FUZZY)" if loc.fuzzy?
-        io.puts "  %s%s:%d%s" % [loc_prefix, loc.file, loc.line, extra]
-      end
-
       if option[:diff] then
-        io.puts
-
-        nodes = hashes[item.structural_hash]
-
-        sources = nodes.map do |s|
-          msg = "sexp_to_#{File.extname(s.file).sub(/./, "")}"
-          self.respond_to?(msg) ? self.send(msg, s) : sexp_to_rb(s)
+        kept.each_with_index do |(entry, _), i|
+          loc_prefix = "%s: " % (?A.ord + i).chr
+          extra = " (FUZZY)" if entry.modified?
+          io.puts "  %s%s:%d%s" % [loc_prefix, entry.file, entry.line, extra]
         end
 
-        io.puts n_way_diff(*sources)
+        io.puts
+        io.puts n_way_diff(*kept.map { |_, source| source })
+      else
+        item.locations.each do |loc|
+          extra = " (FUZZY)" if loc.fuzzy?
+          io.puts "  %s:%d%s" % [loc.file, loc.line, extra]
+        end
       end
     end
   end
